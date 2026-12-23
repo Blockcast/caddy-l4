@@ -270,6 +270,80 @@ func TestServePacketLargeFirstPacket(t *testing.T) {
 	}
 }
 
+// TestServePacketUnread asserts that a packet a handler has put back is matched by the routes after it, and
+// reaches their handler whole and first, though the next packet has been prefetched along with it.
+func TestServePacketUnread(t *testing.T) {
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	matcher := func(length int) caddyhttp.RawMatcherSets {
+		return caddyhttp.RawMatcherSets{
+			caddy.ModuleMap{"testReadLengthMatcher": json.RawMessage(fmt.Sprintf(`{"length":%d}`, length))},
+		}
+	}
+	// Without its first packet, the second route would match only after a third one.
+	back, next := bytes.Repeat([]byte{'b'}, 3), bytes.Repeat([]byte{'n'}, 2*prefetchChunkSize)
+	routes := RouteList{&Route{MatcherSetsRaw: matcher(1)}, &Route{MatcherSetsRaw: matcher(len(back) + len(next))}}
+	if err := routes.Provision(ctx); err != nil {
+		t.Fatalf("provision failed | %s", err)
+	}
+	routes[0].middleware = append(routes[0].middleware, wrapHandler(NextHandlerFunc(func(cx *Connection, next Handler) error {
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := cx.Read(buf)
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(buf[:n], back) {
+				cx.Unread(buf[:n])
+				return next.Handle(cx)
+			}
+		}
+	})))
+	addr := startPacketServer(t, routes.Compile(zap.NewNop(), 3*time.Second, HandlerFunc(echoHandler)), 30*time.Second)
+
+	c := dialPacketServer(t, addr)
+	for _, pkt := range [][]byte{[]byte("skipped"), back, next} {
+		if _, err := c.Write(pkt); err != nil {
+			t.Fatalf("failed to write | %s", err)
+		}
+	}
+	buf := make([]byte, 64<<10)
+	for i, want := range [][]byte{back, next} {
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, err := c.Read(buf)
+		if err != nil {
+			t.Fatalf("packet %d: failed to read | %s", i, err)
+		}
+		if !bytes.Equal(buf[:n], want) {
+			t.Fatalf("packet %d: got a reply of %d bytes, want the %d bytes put back or sent", i, n, len(want))
+		}
+	}
+}
+
+// TestUnreadKeepsPrefetchedPackets asserts that a packet put back goes in front of those prefetched and not read
+// yet, one of them read in part, which keep their boundaries.
+func TestUnreadKeepsPrefetchedPackets(t *testing.T) {
+	cx := &Connection{isPacketConn: true, buf: []byte("onetwothree"), frameSizes: []int{3, 3, 5}}
+	buf := make([]byte, 64)
+	read := func(p []byte, want string) {
+		t.Helper()
+		if n, err := cx.Read(p); err != nil || string(p[:n]) != want {
+			t.Fatalf("got %q, %v, want %q", p[:n], err, want)
+		}
+	}
+	read(buf, "one")
+	read(buf[:1], "t")
+	cx.Unread([]byte("back"))
+	for _, want := range []string{"back", "wo", "three"} {
+		read(buf, want)
+	}
+	cx.Unread([]byte("again")) // nothing is prefetched any more
+	cx.buf, cx.frameSizes = append(cx.buf, "the next"...), append(cx.frameSizes, len("the next"))
+	read(buf, "again")
+	read(buf, "the next")
+}
+
 // TestServePacketEmptyPacket asserts that an empty packet, which UDP allows, reaches the handler
 // as such rather than ending the flow.
 func TestServePacketEmptyPacket(t *testing.T) {

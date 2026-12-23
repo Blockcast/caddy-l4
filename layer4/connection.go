@@ -269,6 +269,21 @@ func (cx *Connection) prefetch() (err error) {
 	return ErrMatchingBufferFull
 }
 
+// Unread puts a packet back that a handler has read, so that the next matcher or
+// handler reads it first. Only for packet conns.
+func (cx *Connection) Unread(packet []byte) {
+	buf, frameSizes := bytes.Clone(packet), []int{len(packet)}
+	// keep what hasn't been read yet of the prefetched packets
+	var frameOffset int
+	for _, size := range cx.frameSizes {
+		if left := min(frameOffset+size, len(cx.buf)) - max(frameOffset, cx.offset); left > 0 {
+			frameSizes = append(frameSizes, left)
+		}
+		frameOffset += size
+	}
+	cx.buf, cx.offset, cx.frameSizes = append(buf, cx.buf[cx.offset:]...), 0, frameSizes
+}
+
 // HasMore means there is more data available for reading. Only for packet conns.
 func (cx *Connection) HasMore() bool {
 	return cx.isPacketConn && len(cx.Conn.(*packetConn).readCh) > 0
