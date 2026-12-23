@@ -162,6 +162,7 @@ func (cx *Connection) Read(p []byte) (n int, err error) {
 			// if we are not in matching mode reset buf automatically after it was consumed
 			cx.offset = 0
 			cx.buf = cx.buf[:0]
+			cx.frameSizes = cx.frameSizes[:0]
 		}
 		return n, nil
 	}
@@ -270,7 +271,8 @@ func (cx *Connection) prefetch() (err error) {
 }
 
 // Unread puts a packet back that a handler has read, so that the next matcher or
-// handler reads it first. Only for packet conns.
+// handler reads it first. Only for packet conns (IsPacketConn). An empty packet is
+// not put back.
 func (cx *Connection) Unread(packet []byte) {
 	buf, frameSizes := bytes.Clone(packet), []int{len(packet)}
 	// keep what hasn't been read yet of the prefetched packets

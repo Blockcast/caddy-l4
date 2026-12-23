@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,10 +339,31 @@ func TestUnreadKeepsPrefetchedPackets(t *testing.T) {
 	for _, want := range []string{"back", "wo", "three"} {
 		read(buf, want)
 	}
+	prefetched := func(pkt string) { cx.buf, cx.frameSizes = append(cx.buf, pkt...), append(cx.frameSizes, len(pkt)) }
 	cx.Unread([]byte("again")) // nothing is prefetched any more
-	cx.buf, cx.frameSizes = append(cx.buf, "the next"...), append(cx.frameSizes, len("the next"))
+	prefetched("the next")
 	read(buf, "again")
 	read(buf, "the next")
+	prefetched("a later one")
+	cx.Unread(nil)
+	read(buf, "a later one")
+}
+
+// TestPacketConnPastDeadline asserts that a read ends at once after any deadline in the past, and that the zero
+// time is none.
+func TestPacketConnPastDeadline(t *testing.T) {
+	pc := &packetConn{readCh: make(chan *packet, 1), closeCh: make(chan *packetConn, 1), idleTimeout: time.Second}
+	for _, past := range []time.Time{time.Now(), time.Unix(0, 0)} {
+		_ = pc.SetReadDeadline(past)
+		if _, err := pc.Read(nil); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("deadline %v: got %v", past, err)
+		}
+	}
+	_ = pc.SetReadDeadline(time.Time{})
+	pc.readCh <- &packet{pooledBuf: make([]byte, 1), n: 1}
+	if n, err := pc.Read(make([]byte, 1)); n != 1 || err != nil {
+		t.Fatalf("no deadline: got %d, %v", n, err)
+	}
 }
 
 // TestServePacketEmptyPacket asserts that an empty packet, which UDP allows, reaches the handler

@@ -310,9 +310,8 @@ type packetConn struct {
 	lastBuf     *bytes.Reader
 	lastBufSize int
 
-	// stores time.Time as Unix nanoseconds, or zero for no deadline, as Read may be
-	// called concurrently with SetReadDeadline
-	deadline      atomic.Int64
+	// atomic, as Read may be called concurrently with SetReadDeadline
+	deadline      atomic.Pointer[time.Time]
 	deadlineTimer *time.Timer
 	idleTimeout   time.Duration
 	idleTimer     *time.Timer
@@ -320,11 +319,7 @@ type packetConn struct {
 
 // SetReadDeadline sets the deadline to wait for data from the underlying net.PacketConn.
 func (pc *packetConn) SetReadDeadline(t time.Time) error {
-	var ns int64
-	if !t.IsZero() {
-		ns = t.UnixNano()
-	}
-	pc.deadline.Store(ns)
+	pc.deadline.Store(&t)
 	if pc.deadlineTimer != nil {
 		pc.deadlineTimer.Reset(time.Until(t))
 	} else {
@@ -335,8 +330,8 @@ func (pc *packetConn) SetReadDeadline(t time.Time) error {
 
 // deadlineExceeded reports whether the read deadline has passed.
 func (pc *packetConn) deadlineExceeded() bool {
-	ns := pc.deadline.Load()
-	return ns != 0 && ns < time.Now().UnixNano()
+	t := pc.deadline.Load()
+	return t != nil && !t.IsZero() && time.Until(*t) <= 0
 }
 
 // lastFrameSize returns the size of the last packet read from the connection and whether it's depleted.
