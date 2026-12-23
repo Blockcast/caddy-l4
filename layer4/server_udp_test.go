@@ -360,7 +360,7 @@ func TestPacketConnPastDeadline(t *testing.T) {
 		}
 	}
 	_ = pc.SetReadDeadline(time.Time{})
-	pc.readCh <- &packet{pooledBuf: make([]byte, 1), n: 1}
+	pc.readCh <- &packet{pooledBuf: make([]byte, 9000), n: 1} // it goes into the pool
 	if n, err := pc.Read(make([]byte, 1)); n != 1 || err != nil {
 		t.Fatalf("no deadline: got %d, %v", n, err)
 	}

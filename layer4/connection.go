@@ -272,7 +272,7 @@ func (cx *Connection) prefetch() (err error) {
 
 // Unread puts a packet back that a handler has read, so that the next matcher or
 // handler reads it first. Only for packet conns (IsPacketConn). An empty packet is
-// not put back.
+// not put back. The packet counts towards MaxMatchingBytes, as prefetched ones do.
 func (cx *Connection) Unread(packet []byte) {
 	buf, frameSizes := bytes.Clone(packet), []int{len(packet)}
 	// keep what hasn't been read yet of the prefetched packets

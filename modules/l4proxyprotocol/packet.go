@@ -102,6 +102,9 @@ func (c *packetConn) prime(timeout time.Duration) error {
 // not alias the reusable read buffer.
 func (c *packetConn) readDatagram() ([]byte, error) {
 	n, err := c.Conn.Read(c.readBuf)
+	for n == 0 && err == nil { // an empty datagram has no header and no payload
+		n, err = c.Conn.Read(c.readBuf)
+	}
 	if n == 0 {
 		return nil, err
 	}
