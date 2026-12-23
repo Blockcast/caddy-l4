@@ -131,17 +131,28 @@ func (cx *Connection) Read(p []byte) (n int, err error) {
 	// after the buffer has been "depleted"
 	if len(cx.buf) > 0 && cx.offset < len(cx.buf) {
 		// for packet conns, do not read past frame boundaries
-		// TODO: if a frame is read in several ops, some handlers may not work correctly
 		if cx.isPacketConn {
+			// find the end of the frame that should be read from, the rest of the buffer
+			// being a frame prefetched in part, whose size isn't recorded yet
+			frameEnd, partial := len(cx.buf), true
 			var frameOffset int
-			// find the frame that should be read from
 			for _, size := range cx.frameSizes {
-				if frameOffset <= cx.offset && cx.offset < frameOffset+size {
-					n = copy(p, cx.buf[cx.offset:min(frameOffset+size, len(cx.buf))])
-					cx.offset += n
+				frameOffset += size
+				if cx.offset < frameOffset {
+					frameEnd, partial = min(frameOffset, len(cx.buf)), false
 					break
 				}
-				frameOffset += size
+			}
+			n = copy(p, cx.buf[cx.offset:frameEnd])
+			cx.offset += n
+			// once not matching, read the rest of a frame prefetched in part along with it,
+			// so that the frame is read whole, as a packet conn is expected to read it
+			if partial && !cx.matching && cx.offset == len(cx.buf) && n < len(p) {
+				if pc, ok := cx.Conn.(*packetConn); ok && pc.lastPacket != nil {
+					m, _ := pc.Read(p[n:])
+					n += m
+					cx.bytesRead += uint64(m) //nolint:gosec // disable G115
+				}
 			}
 		} else {
 			n = copy(p, cx.buf[cx.offset:])
@@ -151,6 +162,7 @@ func (cx *Connection) Read(p []byte) (n int, err error) {
 			// if we are not in matching mode reset buf automatically after it was consumed
 			cx.offset = 0
 			cx.buf = cx.buf[:0]
+			cx.frameSizes = cx.frameSizes[:0]
 		}
 		return n, nil
 	}
@@ -256,6 +268,22 @@ func (cx *Connection) prefetch() (err error) {
 	}
 
 	return ErrMatchingBufferFull
+}
+
+// Unread puts a packet back that a handler has read, so that the next matcher or
+// handler reads it first. Only for packet conns (IsPacketConn). An empty packet is
+// not put back. The packet counts towards MaxMatchingBytes, as prefetched ones do.
+func (cx *Connection) Unread(packet []byte) {
+	buf, frameSizes := bytes.Clone(packet), []int{len(packet)}
+	// keep what hasn't been read yet of the prefetched packets
+	var frameOffset int
+	for _, size := range cx.frameSizes {
+		if left := min(frameOffset+size, len(cx.buf)) - max(frameOffset, cx.offset); left > 0 {
+			frameSizes = append(frameSizes, left)
+		}
+		frameOffset += size
+	}
+	cx.buf, cx.offset, cx.frameSizes = append(buf, cx.buf[cx.offset:]...), 0, frameSizes
 }
 
 // HasMore means there is more data available for reading. Only for packet conns.

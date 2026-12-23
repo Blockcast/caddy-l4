@@ -118,10 +118,10 @@ func TestPacketConnPassesThroughWhenHeaderNotRequired(t *testing.T) {
 }
 
 // TestPacketConnRequiredHeaderMissing verifies that a datagram lacking a
-// required PROXY header is rejected.
+// required PROXY header is rejected, also after an empty one.
 func TestPacketConnRequiredHeaderMissing(t *testing.T) {
 	conn := newPacketConn(&fakeDatagramConn{
-		datagrams: [][]byte{[]byte("plain datagram")},
+		datagrams: [][]byte{{}, []byte("plain datagram")},
 		local:     &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5000},
 		remote:    &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 6000},
 	}, true)

@@ -310,8 +310,8 @@ type packetConn struct {
 	lastBuf     *bytes.Reader
 	lastBufSize int
 
-	// stores time.Time as Unix as Read maybe called concurrently with SetReadDeadline
-	deadline      atomic.Int64
+	// atomic, as Read may be called concurrently with SetReadDeadline
+	deadline      atomic.Pointer[time.Time]
 	deadlineTimer *time.Timer
 	idleTimeout   time.Duration
 	idleTimer     *time.Timer
@@ -319,7 +319,7 @@ type packetConn struct {
 
 // SetReadDeadline sets the deadline to wait for data from the underlying net.PacketConn.
 func (pc *packetConn) SetReadDeadline(t time.Time) error {
-	pc.deadline.Store(t.Unix())
+	pc.deadline.Store(&t)
 	if pc.deadlineTimer != nil {
 		pc.deadlineTimer.Reset(time.Until(t))
 	} else {
@@ -328,8 +328,10 @@ func (pc *packetConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func isDeadlineExceeded(t time.Time) bool {
-	return !t.IsZero() && t.Before(time.Now())
+// deadlineExceeded reports whether the read deadline has passed.
+func (pc *packetConn) deadlineExceeded() bool {
+	t := pc.deadline.Load()
+	return t != nil && !t.IsZero() && time.Until(*t) <= 0
 }
 
 // lastFrameSize returns the size of the last packet read from the connection and whether it's depleted.
@@ -341,8 +343,9 @@ func (pc *packetConn) lastFrameStat() (int, bool) {
 func (pc *packetConn) Read(b []byte) (n int, err error) {
 	if pc.lastPacket != nil {
 		// There is a partial buffer to continue reading from the previous
-		// packet.
-		n, err = pc.lastBuf.Read(b)
+		// packet. Its io.EOF is ignored, as the packet may be empty, e.g. if
+		// it's been kept by WaitForMore.
+		n, _ = pc.lastBuf.Read(b)
 		if pc.lastBuf.Len() == 0 {
 			udpBufPool.Put(pc.lastPacket.pooledBuf)
 			pc.lastPacket = nil
@@ -351,7 +354,7 @@ func (pc *packetConn) Read(b []byte) (n int, err error) {
 		return
 	}
 	// check deadline
-	if isDeadlineExceeded(time.Unix(pc.deadline.Load(), 0)) {
+	if pc.deadlineExceeded() {
 		return 0, os.ErrDeadlineExceeded
 	}
 	// set or refresh idle timeout
@@ -369,8 +372,10 @@ func (pc *packetConn) Read(b []byte) (n int, err error) {
 				done = true
 				break
 			}
+			// An empty packet, which UDP allows, reads as 0, nil, rather than
+			// with the io.EOF of an empty buffer, as the flow goes on
 			buf := bytes.NewReader(pkt.pooledBuf[:pkt.n])
-			n, err = buf.Read(b)
+			n, _ = buf.Read(b)
 			if buf.Len() == 0 {
 				// Buffer fully consumed, release it.
 				udpBufPool.Put(pkt.pooledBuf)
@@ -384,7 +389,7 @@ func (pc *packetConn) Read(b []byte) (n int, err error) {
 			return
 		case <-pc.deadlineTimer.C:
 			// deadline may change during the wait, recheck
-			if isDeadlineExceeded(time.Unix(pc.deadline.Load(), 0)) {
+			if pc.deadlineExceeded() {
 				return 0, os.ErrDeadlineExceeded
 			}
 			// next loop will run. Don't call Read as that will reset the idle timer.
