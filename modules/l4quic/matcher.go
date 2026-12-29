@@ -29,6 +29,7 @@ import (
 	"math"
 	"math/big"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -116,19 +117,16 @@ func (m *MatchQUIC) Match(cx *layer4.Connection) (bool, error) {
 		return false, err
 	}
 
-	// Use a workaround to match ALPNs. This way quic.EarlyListener.Accept() exits on deadline
-	// if it receives a packet having an ALPN other than those present in tls.Config.NextProtos.
-	repl := cx.Replacer()
-	tlsConf := &tls.Config{Certificates: m.tlsConf.Certificates, MinVersion: tls.VersionTLS13}
-	for _, matcher := range m.matchers {
-		if alpnMatcher, ok := matcher.(*l4tls.MatchALPN); ok {
-			for _, alpnValue := range *alpnMatcher {
-				alpnValue = repl.ReplaceAll(alpnValue, "")
-				if len(alpnValue) > 0 {
-					tlsConf.NextProtos = append(tlsConf.NextProtos, alpnValue)
-				}
-			}
-		}
+	// Take the client's ALPNs from its ClientHello for the matchers below. With tls.Config.NextProtos set instead,
+	// a client that offers none of them is refused, and quic.EarlyListener.Accept() only returns on deadline.
+	var alpns atomic.Pointer[[]string]
+	tlsConf := &tls.Config{
+		Certificates: m.tlsConf.Certificates,
+		MinVersion:   tls.VersionTLS13,
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			alpns.Store(&chi.SupportedProtos)
+			return nil, nil
+		},
 	}
 
 	// Create a new fakePacketConn pipe
@@ -241,6 +239,7 @@ func (m *MatchQUIC) Match(cx *layer4.Connection) (bool, error) {
 	qState := qConn.ConnectionState()
 
 	// Add values to the replacer
+	repl := cx.Replacer()
 	repl.Set(quicTLSServerNameReplKey, qState.TLS.ServerName)
 	repl.Set(quicTLSVersionReplKey, caddytls.ProtocolName(qState.TLS.Version))
 	repl.Set(quicVersionReplKey, qState.Version.String())
@@ -252,20 +251,13 @@ func (m *MatchQUIC) Match(cx *layer4.Connection) (bool, error) {
 		SupportedCurves:   nil,
 		SupportedPoints:   nil,
 		SignatureSchemes:  nil,
-		SupportedProtos:   []string{qState.TLS.NegotiatedProtocol}, // Empty if no ALPNs are provided
-		SupportedVersions: []uint16{tls.VersionTLS13},              // Presumed to always be TLS 1.3
+		SupportedProtos:   *alpns.Load(),
+		SupportedVersions: []uint16{tls.VersionTLS13}, // Presumed to always be TLS 1.3
 		Conn:              cx,
 	}
 
 	// Check TLS matchers if any
 	for _, matcher := range m.matchers {
-		// ALPN matching is implicitly done above when the QUIC listener is initialised,
-		// as quic.EarlyConnection.ConnectionState().TLS.NegotiatedProtocol is only filled
-		// when the client's ALPN matches one of the values set in tls.Config.NextProtos.
-		if _, isMatchALPN := matcher.(*l4tls.MatchALPN); isMatchALPN {
-			continue
-		}
-
 		// TODO: even though we have more data than the standard lib's
 		// ClientHelloInfo lets us fill, the matcher modules we use do
 		// not accept our own type; but the advantage of this is that
