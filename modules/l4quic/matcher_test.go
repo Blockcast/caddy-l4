@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"go.uber.org/zap"
@@ -164,6 +165,44 @@ func Test_MatchQUIC_DeadlineReturnsNotMatched(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatalf("Match returned err=%v for deadline-exceeded path; want nil so layer4 marks NotMatched and falls through (returning ErrConsumedAllPrefetchedBytes here would block the route loop until matchingTimeout)", err)
+	}
+}
+
+// Test_MatchQUIC_OtherALPNIsNotMatchedAtOnce asserts that a client offering none of the ALPNs of a route
+// goes on to the next route right away, rather than after QUICAcceptTimeout: its ClientHello is complete.
+func Test_MatchQUIC_OtherALPNIsNotMatchedAtOnce(t *testing.T) {
+	isTesting = true
+	m := &MatchQUIC{MatchersRaw: map[string]json.RawMessage{
+		"alpn": json.RawMessage(`["custom"]`),
+	}}
+
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	if err := m.Provision(ctx); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+
+	in, out := newFakePacketConnPipe(&net.UDPAddr{}, nil)
+	defer func() {
+		_, _ = io.Copy(io.Discard, out)
+		_ = out.Close()
+	}()
+
+	cx := layer4.WrapConnection(out, []byte{}, zap.NewNop())
+	go func() {
+		_, err := in.Write(packet1)
+		assertNoError(t, err)
+		_ = in.Close()
+	}()
+
+	start := time.Now()
+	matched, err := m.Match(cx)
+	if matched || err != nil {
+		t.Fatalf("Match returned %v, %v for a client of h3; want false, nil", matched, err)
+	}
+	if waited := time.Since(start); waited >= QUICAcceptTimeout {
+		t.Fatalf("Match took %v to refuse a complete ClientHello", waited)
 	}
 }
 
